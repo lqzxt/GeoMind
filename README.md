@@ -1,34 +1,38 @@
-# GeoMind: A Context-Aware Agentic Workflow for Lithology Classification with Reasoned Tool Invocation
+# GeoMind: Context-Aware Lithology Prediction via Evidence-Grounded Agentic Reasoning
 
 ![KDD 2027](https://img.shields.io/badge/KDD-2027%20Accepted-blue)
 
-> 🎉 **News:** Our paper, **"GeoMind: A Context-Aware Agentic Workflow for Lithology Classification with Reasoned Tool Invocation,"** has been accepted to **KDD 2027**.
+> 🎉 **News:** Our paper, **"GeoMind: Context-Aware Lithology Prediction via Evidence-Grounded Agentic Reasoning,"** has been accepted to **KDD 2027**.
 >
-> **Note:** This repository contains the official implementation of GeoMind.
+> This repository contains the official implementation of GeoMind.
 
 ## 📖 Overview
 
-**GeoMind** is a context-aware, tool-augmented agentic framework for **lithology classification from well logs**. Instead of treating multivariate well-log interpretation as a static, single-step prediction task, GeoMind formulates it as a **sequential reasoning and decision-making process**.
+**GeoMind** is a tool-augmented agentic framework for **context-aware lithology prediction from well logs**. Reliable lithology prediction requires more than mapping geophysical measurements to rock types: it requires integrating depth-wise trends, historical geological references, and stratigraphic constraints.
 
-Existing numerical classifiers can be sensitive to local noise and produce geologically implausible, fragmented predictions, while standalone language models may struggle with fine-grained numerical signals. GeoMind integrates numerical predictions, retrieved neighborhood evidence, geological trend interpretation, and stratigraphic constraints through a **Planner–Executor–Reflector** workflow.
+Rather than treating lithology prediction as a static, single-step mapping, GeoMind formulates it as a **sequential reasoning process that adaptively acquires and integrates contextual evidence**. Through a Planner–Executor–Reflector workflow, GeoMind coordinates numerical predictors and LLM-based reasoning to produce accurate, geologically consistent, and traceable predictions.
 
-The framework combines **domain-adaptive supervised fine-tuning (SFT)** with **process-supervised reinforcement learning**. Its **Module-Aware Group Relative Policy Optimization (MAPO)** method provides module-specific learning signals for intermediate reasoning, helping address credit assignment across multi-step agent interactions.
+To facilitate effective contextual reasoning, GeoMind combines domain-adaptive supervised fine-tuning (SFT) with fine-grained process supervision and **Module-Aware Group Relative Policy Optimization (MAPO)**, guiding intermediate evidence interpretation, reasoning, and prediction refinement.
 
 ## 🚀 Key Features
 
-- **Adaptive agentic workflow:** A Planner dynamically chooses analytical tools; an Executor produces evidence and candidate predictions; and a Reflector resolves disagreements and revises predictions under geological constraints.
-- **Hierarchical geological toolkit:** Seven specialized tools span **perception**, **reasoning**, and **analysis**, enabling evidence-grounded lithology interpretation.
-- **Fine-grained process rewards:** Dedicated rewards supervise trend quality, intermediate LLM classification accuracy, and reflection-based correction, rather than relying only on final correctness.
-- **MAPO training:** Module-local group-relative advantages and state-dispersion-based attenuation support more targeted, stable policy updates, with KL regularization against a reference policy.
-- **Inference-consistent training:** Well-level **K-fold stacking** supplies out-of-fold numerical predictions and prevents held-out well information from leaking into retrieval or stratigraphic statistics used during agent training.
+- **Adaptive contextual evidence acquisition:** Dynamically selects and orchestrates analytical tools according to well-log characteristics and geological context.
+- **Evidence-grounded agentic reasoning:** Integrates numerical predictions, historical geological references, and semantic trend descriptions through a Planner–Executor–Reflector workflow.
+- **Hierarchical geological toolkit:** Seven specialized tools across perception, reasoning, and analysis support evidence construction, lithology inference, and stratigraphic validation.
+- **Fine-grained process supervision:** Provides dedicated learning signals for trend interpretation, intermediate prediction accuracy, and reflection-based correction.
+- **Module-aware policy optimization:** MAPO uses module-local group-relative advantages and state-aware attenuation to address credit assignment across multi-step agent interactions.
+- **Inference-consistent training:** Well-level K-fold stacking generates out-of-fold numerical predictions and excludes held-out wells from fold-specific retrieval indices and stratigraphic transition statistics.
+- **Compatibility across numerical predictors:** GeoMind consistently improves XGBoost, InceptionTime, and GPT4TS across the evaluated benchmarks.
 
 ## 🧩 GeoMind Framework
 
 ### Planner–Executor–Reflector
 
-1. **Planner:** Examines well-log characteristics and constructs an adaptive sequence of tool invocations.
-2. **Executor:** Invokes specialized tools to derive numerical and semantic evidence, generate candidate lithology predictions, and detect potential inconsistencies.
-3. **Reflector:** Integrates neural, neighbor-based, and LLM predictions with confidence and geological validation signals to produce a final classification and explanation.
+1. **Planner:** Analyzes well-log characteristics, including signal variability and depth continuity, and generates an adaptive sequence of tool invocations.
+2. **Executor:** Acquires and integrates contextual evidence through perception, reasoning, and analysis tools to generate candidate lithology predictions, confidence signals, and diagnostic reports.
+3. **Reflector:** Reconciles heterogeneous evidence and predictor disagreements, refining predictions under geological constraints and producing a final lithology label with an explanation.
+
+The executor does not follow a fixed tool sequence: actual execution paths are dynamically determined by the planner.
 
 ### Toolkit
 
