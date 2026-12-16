@@ -14,12 +14,14 @@ class WellDataLoader:
         self.dataset_name = config.DATASET_NAME
         self.wells: Dict[str, pd.DataFrame] = {}
     
-    def load_from_csv(self, file_path: str) -> pd.DataFrame:
+    def load_from_csv(self, file_path: str | Path) -> pd.DataFrame:
         df = pd.read_csv(file_path)
         processed_data = self.preprocess_well(df.copy())
         return processed_data
     
-    def load_from_directory(self, directory: str = None, split: str = 'train') -> Dict[str, pd.DataFrame]:
+    def load_from_directory(
+        self, directory: str | Path = None, split: str = 'train', strict: bool = False
+    ) -> Dict[str, pd.DataFrame]:
         if directory is None:
             if split == 'train':
                 directory = Path(self.config.TRAIN_PATH)
@@ -30,30 +32,47 @@ class WellDataLoader:
             else:
                 raise ValueError(f"Invalid split: {split}. Must be 'train', 'val', or 'test'")
         else:
-            directory = Path(directory)
-        
-        if not directory.exists():
+            directory = Path(directory).expanduser()
+            if not directory.exists() and not directory.is_absolute():
+                repository_path = Path(__file__).resolve().parent / directory
+                if repository_path.exists():
+                    directory = repository_path
+
+        self.wells = {}
+
+        if directory.is_file():
+            csv_files = [directory] if directory.suffix.casefold() == '.csv' else []
+        elif directory.is_dir():
+            csv_files = sorted(
+                (path for path in directory.iterdir() if path.is_file() and path.suffix.casefold() == '.csv'),
+                key=lambda path: path.name.casefold(),
+            )
+        else:
+            if strict:
+                raise FileNotFoundError(f"{split} data directory does not exist: {directory}")
             console.print(f"[red]Error: Directory does not exist {directory}[/red]")
             return {}
-        
+
         wells = {}
-        
-        csv_files = list(directory.glob("*.csv"))
-        
+
         if not csv_files:
+            if strict:
+                raise FileNotFoundError(f"No CSV files found in {split} data path: {directory}")
             console.print(f"[yellow]Warning: No CSV files found in directory {directory}[/yellow]")
             return wells
-        
+
         console.print(f"[blue]Found {len(csv_files)} CSV files in {directory}[/blue]")
         
         for file_path in csv_files:
             well_id = file_path.stem
             
             try:
-                well_data = self.load_from_csv(str(file_path))
+                well_data = self.load_from_csv(file_path)
                 wells[well_id] = well_data
                 console.print(f"[green]OK Loaded: {well_id} ({len(well_data)} rows)[/green]")
             except Exception as e:
+                if strict:
+                    raise ValueError(f"Failed to load {split} well {file_path}") from e
                 console.print(f"[red]X Load failed: {well_id} - {str(e)}[/red]")
         
         self.wells = wells

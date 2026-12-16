@@ -39,7 +39,11 @@ class ActionExecutor:
         llm_caller: Callable[[str], str],
         context_length: int = 16,
         post_length: int = 16,
-        silent: bool = False
+        silent: bool = False,
+        query_well_id: Optional[str] = None,
+        query_fold_id: Optional[Any] = None,
+        module_callers: Optional[Dict[str, Callable[[str], str]]] = None,
+        on_action: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         results = {
             "plan": plan,
@@ -62,6 +66,7 @@ class ActionExecutor:
         nn_predictions_list = []
         llm_predictions_list = []
         knn_predictions_list = []
+        module_callers = module_callers or {}
         
         for tool_name in plan:
             
@@ -71,14 +76,14 @@ class ActionExecutor:
                         well_data=well_data,
                         batch_start_idx=batch_start_idx,
                         batch_size=len(batch_data),
-                        llm_caller=llm_caller,
+                        llm_caller=module_callers.get("trend", llm_caller),
                         context_length=context_length,
                         post_length=post_length
                     )
                     results["tool_outputs"]["extract_trend_features"] = {
                         "is_valid": is_valid,
                         "has_trend": trend_description is not None,
-                        "format_error": False
+                        "format_error": not is_valid
                     }
                     results["trend_description"] = trend_description
                 
@@ -97,11 +102,19 @@ class ActionExecutor:
                 
                 elif tool_name == "retrieve_nearest_neighbors":
                     neighbors_info = []
-                    for _, row in batch_data.iterrows():
+                    for offset, (_, row) in enumerate(batch_data.iterrows()):
                         query_sample = row[self.tool.feature_columns].values
+                        query_identity = {}
+                        if query_well_id is not None:
+                            query_identity["well_id"] = query_well_id
+                        if query_fold_id is not None:
+                            query_identity["fold_id"] = query_fold_id
+                        if query_identity:
+                            query_identity["row_id"] = batch_start_idx + offset
                         neighbors = self.tool.retrieve_nearest_neighbors(
                             query_sample=query_sample,
-                            num_neighbors=5
+                            num_neighbors=5,
+                            exclude_identity=query_identity,
                         )
                         neighbors_info.append(neighbors)
                     
@@ -112,13 +125,15 @@ class ActionExecutor:
                 elif tool_name == "llm_classify":
                     llm_think, llm_answer = self.tool.llm_classify(
                         batch_data=batch_data,
-                        llm_caller=llm_caller,
+                        llm_caller=module_callers.get("reasoning", llm_caller),
                         trend_description=trend_description,
                         nn_predictions=nn_predictions_str,
                         neighbors_info=neighbors_info
                     )
                     
-                    format_error = False
+                    format_error = not llm_answer
+                    llm_predictions_list = []
+                    results["llm_predictions"] = None
                     if llm_answer:
                         llm_predictions_list, format_error = self._parse_llm_classifications(
                             llm_answer, len(batch_data)
@@ -134,7 +149,10 @@ class ActionExecutor:
                 elif tool_name == "knn_classify":
                     knn_predictions_raw = self.tool.knn_classify(
                         batch_data=batch_data,
-                        num_neighbors=5
+                        num_neighbors=5,
+                        query_well_id=query_well_id,
+                        query_row_start=batch_start_idx,
+                        query_fold_id=query_fold_id,
                     )
                     knn_predictions_list = self._normalize_predictions_to_text(knn_predictions_raw)
                     results["knn_predictions"] = knn_predictions_list
@@ -179,7 +197,7 @@ class ActionExecutor:
                             nn_predictions=nn_predictions_list,
                             llm_predictions=llm_predictions_list,
                             knn_predictions=knn_predictions_list,
-                            llm_caller=llm_caller,
+                            llm_caller=module_callers.get("reflector", llm_caller),
                             disagreement_report=results.get("disagreement_report"),
                             transition_report=results.get("transition_report")
                         )
@@ -199,6 +217,8 @@ class ActionExecutor:
                 if not silent:
                     console.print(f"[red]❌ Tool {tool_name} execution failed: {e}[/red]")
                 results["tool_outputs"][tool_name] = {"error": str(e), "traceback": str(e.__traceback__)}
+            if on_action is not None:
+                on_action(tool_name, results)
         
         return results
     
@@ -243,7 +263,9 @@ def execute_plan(
     llm_caller: Callable[[str], str],
     tool: LithologyTool,
     context_length: int = 16,
-    post_length: int = 16
+    post_length: int = 16,
+    query_well_id: Optional[str] = None,
+    query_fold_id: Optional[Any] = None,
 ) -> Dict[str, Any]:
     executor = ActionExecutor(tool)
     return executor.execute(
@@ -253,5 +275,7 @@ def execute_plan(
         batch_start_idx=batch_start_idx,
         llm_caller=llm_caller,
         context_length=context_length,
-        post_length=post_length
+        post_length=post_length,
+        query_well_id=query_well_id,
+        query_fold_id=query_fold_id,
     )

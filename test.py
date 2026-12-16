@@ -13,7 +13,7 @@ from rich.progress import Progress, TaskID
 
 from constants import get_dataset_config
 from data_loader import WellDataLoader
-from LLM_caller import get_reward_response
+from LLM_caller import get_inference_response
 from planner import Planner
 from executor import ActionExecutor
 from reflector import Reflector
@@ -85,6 +85,8 @@ class TestRunner:
         self.use_llm_planning = use_llm_planning
         self.batch_size = batch_size
         self.stride = stride if stride is not None else batch_size
+        if not 0 < self.stride <= self.batch_size:
+            raise ValueError("Stride must be positive and no larger than batch size")
         self.context_length = context_length
         self.post_length = post_length
         self.max_workers = max_workers
@@ -129,19 +131,27 @@ class TestRunner:
     
     def build_index(self, split: str = "train"):
         console.print(f"\n[cyan]Building retrieval index...[/cyan]")
-        train_wells = self.data_loader.load_from_directory(split=split)
+        train_dir = self.config.get_model_path(split, self.model_name)
+        train_wells = self.data_loader.load_from_directory(directory=train_dir, split=split, strict=True)
         
         if not train_wells:
             console.print(f"[yellow]⚠ Training data not found, skipping index build[/yellow]")
             return
         
         all_train_data = pd.concat(train_wells.values(), ignore_index=True)
-        
-        self.tool.build_retrieval_index(all_train_data)
+        index_metadata = pd.DataFrame(
+            [
+                {"well_id": well_id, "row_id": row_id}
+                for well_id, well_data in train_wells.items()
+                for row_id in range(len(well_data))
+            ]
+        )
+
+        self.tool.build_retrieval_index(all_train_data, metadata=index_metadata)
         console.print(f"[green]✓ Retrieval index built ({len(all_train_data)} samples)[/green]")
         
         if self.config.TARGET_COLUMN in all_train_data.columns:
-            self.tool.build_transition_matrix(all_train_data)
+            self.tool.build_transition_matrix(train_wells)
             console.print(f"[green]✓ Transition probability matrix built[/green]")
     
     def process_batch(
@@ -158,13 +168,15 @@ class TestRunner:
         self.logger.info(f"Start processing batch {batch_idx}: samples {batch_start}-{batch_end}")
         
         actual_batch_size = len(batch_data)
+        visible_batch = batch_data.drop(columns=[self.config.TARGET_COLUMN], errors="ignore")
+        visible_well = well_data.drop(columns=[self.config.TARGET_COLUMN], errors="ignore")
         
         batch_llm_logger = LLMCallLogger()
         
         def llm_caller_with_logging(prompt: str, call_type: str = "general") -> str:
             try:
                 self.logger.debug(f"Batch {batch_idx} - LLM Call ({call_type})")
-                response = get_reward_response(prompt)
+                response = get_inference_response(prompt)
                 batch_llm_logger.log_call(prompt, response, call_type)
                 global_llm_logger.log_call(prompt, response, call_type)
                 self.logger.debug(f"Batch {batch_idx} - LLM Response Success")
@@ -176,8 +188,8 @@ class TestRunner:
         try:
             self.logger.debug(f"Batch {batch_idx} - Creating Plan")
             plan = self.planner.create_plan(
-                batch_data=batch_data,
-                well_data=well_data,
+                batch_data=visible_batch,
+                well_data=visible_well,
                 use_llm_planning=self.use_llm_planning,
                 llm_caller=lambda p: llm_caller_with_logging(p, "planning")
             )
@@ -187,6 +199,7 @@ class TestRunner:
             tool = LithologyTool(self.config)
             tool.train_data = self.tool.train_data
             tool.train_features = self.tool.train_features
+            tool._index_metadata = self.tool._index_metadata
             tool._index_built = self.tool._index_built
             tool.transition_matrix = self.tool.transition_matrix
             tool._transition_built = self.tool._transition_built
@@ -195,13 +208,14 @@ class TestRunner:
             executor = ActionExecutor(tool)
             execution_results = executor.execute(
                 plan=plan,
-                batch_data=batch_data,
-                well_data=well_data,
+                batch_data=visible_batch,
+                well_data=visible_well,
                 batch_start_idx=batch_start,
                 llm_caller=lambda p: llm_caller_with_logging(p, "execution"),
                 context_length=self.context_length,
                 post_length=self.post_length,
-                silent=True
+                silent=True,
+                query_well_id=well_id,
             )
             self.logger.debug(f"Batch {batch_idx} - Tool Execution Complete")
             
@@ -325,16 +339,14 @@ class TestRunner:
         while batch_start < len(well_data):
             batch_end = min(batch_start + self.batch_size, len(well_data))
             
-            if batch_end - batch_start < self.batch_size and batch_start > 0:
-                batch_start = max(0, len(well_data) - self.batch_size)
-                batch_end = len(well_data)
-            
             batch_configs.append({
                 "batch_idx": batch_idx,
                 "batch_start": batch_start,
                 "batch_end": batch_end
             })
             
+            if batch_end == len(well_data):
+                break
             batch_idx += 1
             batch_start += self.stride
         
@@ -477,13 +489,13 @@ class TestRunner:
         
         if custom_test_dir:
             console.print(f"[yellow]Using custom test directory: {custom_test_dir}[/yellow]")
-            wells = self.data_loader.load_from_directory(directory=custom_test_dir)
+            wells = self.data_loader.load_from_directory(directory=custom_test_dir, split=split, strict=True)
         elif self.model_name:
             test_dir = self.config.get_model_path(split, self.model_name)
             console.print(f"[yellow]Using model test data: {test_dir}[/yellow]")
-            wells = self.data_loader.load_from_directory(directory=test_dir)
+            wells = self.data_loader.load_from_directory(directory=test_dir, split=split, strict=True)
         else:
-            wells = self.data_loader.load_from_directory(split=split)
+            wells = self.data_loader.load_from_directory(split=split, strict=True)
         
         if not wells:
             console.print(f"[red]Error: No well data loaded[/red]")
@@ -560,7 +572,7 @@ def main():
     EXP_NAME = "test_run_v3"
     SPLIT = "test"
     MAX_WELLS = 1
-    use_llm_planning = True
+    USE_LLM_PLANNING = True
     BATCH_SIZE = 16
     STRIDE = 16
     MAX_WORKERS = 20

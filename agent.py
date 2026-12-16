@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import json
 import traceback
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Type, TypedDict, cast
@@ -22,11 +21,14 @@ from tools import LithologyTool
 from planner import Planner
 from executor import ActionExecutor
 from reflector import Reflector
-from LLM_caller import get_reward_response
+from LLM_caller import get_reward_response, parse_reward_json
 from constants import get_dataset_config
 from agentlightning import emit_reward
 
 console = Console()
+
+TREND_RUBRIC_WEIGHT = 0.8
+TREND_TERMINAL_ACCURACY_WEIGHT = 0.2
 
 
 class WellLogTask(TypedDict):
@@ -36,6 +38,7 @@ class WellLogTask(TypedDict):
     batch_data: Dict[str, Any]
     batch_start_idx: int
     ground_truth: List[int]
+    split: str
 
 
 class LitWellLogClassifier(agl.LitAgent[WellLogTask]):
@@ -87,6 +90,9 @@ class LitWellLogClassifier(agl.LitAgent[WellLogTask]):
         console.print(f"[green]✓ Supported datasets: {', '.join(dataset_names)}[/green]")
         console.print("[bold green]✓ Agent initialization complete (Multi-dataset mixed mode)[/bold green]")
 
+    def _model_visible_data(self, data: pd.DataFrame, config: Any) -> pd.DataFrame:
+        return data.drop(columns=[config.TARGET_COLUMN], errors="ignore").copy()
+
     def _save_llm_log(self, category: str, prompt: str, response: str):
         try:
             call_id = str(uuid.uuid4())
@@ -130,7 +136,8 @@ class LitWellLogClassifier(agl.LitAgent[WellLogTask]):
             
             wells = self.data_loaders[dataset_name].load_from_directory(
                 directory=directory,
-                split=split
+                split=split,
+                strict=True,
             )
             all_data[dataset_name] = wells
             
@@ -142,54 +149,34 @@ class LitWellLogClassifier(agl.LitAgent[WellLogTask]):
     
     def load_training_and_validation_data(
         self,
-        model_name: str = None
-    ) -> Dict[str, Dict[str, pd.DataFrame]]:
-        if model_name:
-            console.print(f"[cyan]Loading combined training + validation data (Model: {model_name})...[/cyan]")
-        else:
-            console.print("[cyan]Loading combined training + validation data (Original data)...[/cyan]")
-        
-        all_data = {}
-        
-        for dataset_name in self.dataset_names:
-            console.print(f"\n[blue]Processing {dataset_name} dataset...[/blue]")
-            config = self.configs[dataset_name]
-            
-            train_dir = config.get_model_path('train', model_name)
-            if model_name:
-                console.print(f"  Loading train_{model_name}...")
-            else:
-                console.print(f"  Loading train...")
-            
-            train_wells = self.data_loaders[dataset_name].load_from_directory(
-                directory=train_dir,
-                split='train'
-            )
-            
-            val_dir = config.get_model_path('val', model_name)
-            if model_name:
-                console.print(f"  Loading val_{model_name}...")
-            else:
-                console.print(f"  Loading val...")
-            
-            val_wells = self.data_loaders[dataset_name].load_from_directory(
-                directory=val_dir,
-                split='val'
-            )
-            
-            combined_wells = {**train_wells, **val_wells}
-            all_data[dataset_name] = combined_wells
-            
-            self.data_loaders[dataset_name].wells = combined_wells
-            
-            console.print(
-                f"[green]✓ {dataset_name}: "
-                f"{len(train_wells)} training wells + {len(val_wells)} validation wells = "
-                f"{len(combined_wells)} total wells[/green]"
-            )
-        
-        return all_data
-    
+        model_name: str | None = None,
+        train_dir: str | None = None,
+        val_dir: str | None = None,
+    ) -> tuple[Dict[str, Dict[str, pd.DataFrame]], Dict[str, Dict[str, pd.DataFrame]]]:
+        if (train_dir is None) != (val_dir is None):
+            raise ValueError("Provide both --train_dir and --val_dir for a custom split")
+        if train_dir is not None and len(self.dataset_names) != 1:
+            raise ValueError("Custom split directories require a single dataset")
+        train_data, val_data = {}, {}
+        for name in self.dataset_names:
+            config = self.configs[name]
+            loader = self.data_loaders[name]
+            for split, directory, data in (("train", train_dir, train_data), ("val", val_dir, val_data)):
+                if directory is None:
+                    directory = config.get_model_path(split, model_name)
+                wells = loader.load_from_directory(directory=directory, split=split, strict=True)
+                if not wells:
+                    raise ValueError(f"No {split} wells for {name} in {directory}")
+                for well_id, frame in wells.items():
+                    if frame.empty or config.TARGET_COLUMN not in frame:
+                        raise ValueError(f"Missing labeled data for {name}/{split}/{well_id}")
+                data[name] = wells
+            overlap = train_data[name].keys() & val_data[name].keys()
+            if overlap:
+                raise ValueError(f"Overlapping train/val wells for {name}: {sorted(overlap)}")
+            loader.wells = {**train_data[name], **val_data[name]}
+        return train_data, val_data
+
     def build_retrieval_index(
         self,
         train_data: Dict[str, Dict[str, pd.DataFrame]] = None,
@@ -205,13 +192,28 @@ class LitWellLogClassifier(agl.LitAgent[WellLogTask]):
                 console.print(f"[yellow]Warning: {dataset_name} has no data, skipping index build[/yellow]")
                 continue
             
-            train_data_list = list(wells.values())
+            train_data_list = []
+            metadata_rows = []
+            for well_id, well_data in wells.items():
+                train_data_list.append(well_data)
+                metadata_rows.extend(
+                    {
+                        "well_id": well_id,
+                        "row_id": row_id,
+                    }
+                    for row_id in range(len(well_data))
+                )
+
             if train_data_list:
                 dataset_train_data = pd.concat(train_data_list, ignore_index=True)
+                index_metadata = pd.DataFrame(metadata_rows)
                 console.print(f"[blue]{dataset_name}: Building retrieval index using {len(dataset_train_data)} samples...[/blue]")
                 
-                self.tools[dataset_name].build_retrieval_index(dataset_train_data)
-                self.tools[dataset_name].build_transition_matrix(dataset_train_data)
+                self.tools[dataset_name].build_retrieval_index(
+                    dataset_train_data,
+                    metadata=index_metadata,
+                )
+                self.tools[dataset_name].build_transition_matrix(wells)
                 
                 console.print(f"[green]✓ {dataset_name} index and transition matrix build complete[/green]")
     
@@ -220,7 +222,7 @@ class LitWellLogClassifier(agl.LitAgent[WellLogTask]):
         task: WellLogTask,
         resources: agl.NamedResources,
         rollout_info: agl.Rollout,
-    ) -> float | None:
+    ) -> None:
         dataset_name = task.get("dataset_name", "unknown")
         well_id = task.get("well_id", "unknown")
         batch_idx = task.get("batch_idx", -1)
@@ -229,8 +231,7 @@ class LitWellLogClassifier(agl.LitAgent[WellLogTask]):
             attempted_rollout = cast(AttemptedRollout, rollout_info)
             
             if dataset_name not in self.tools:
-                console.print(f"[red]Error: Unknown dataset {dataset_name}[/red]")
-                return -0.5
+                raise ValueError(f"Unknown dataset {dataset_name}")
             
             tool = self.tools[dataset_name]
             planner = self.planners[dataset_name]
@@ -239,13 +240,8 @@ class LitWellLogClassifier(agl.LitAgent[WellLogTask]):
             config = self.configs[dataset_name]
             
             if not tool._index_built:
-                console.print(f"[yellow]Detected {dataset_name} index not built, attempting auto-build...[/yellow]")
-                train_data = self.load_training_data({dataset_name: 'train'})
-                self.build_retrieval_index(train_data)
-                if not tool._index_built:
-                    console.print(f"[red]Error: Unable to build {dataset_name} index[/red]")
-                    return -0.5
-            
+                raise RuntimeError(f"Build the training index for {dataset_name} before rollout")
+
             llm: agl.LLM = cast(agl.LLM, resources["main_llm"])
             
             batch_df = pd.DataFrame(task["batch_data"])
@@ -255,8 +251,10 @@ class LitWellLogClassifier(agl.LitAgent[WellLogTask]):
             data_loader = self.data_loaders[dataset_name]
             well_data = data_loader.get_well(well_id)
             if well_data is None:
-                console.print(f"[red]Error: Data for well {well_id} not found[/red]")
-                return -0.5
+                raise ValueError(f"Data for well {well_id} not found")
+
+            batch_df = self._model_visible_data(batch_df, config)
+            well_data = self._model_visible_data(well_data, config)
             
             llm_caller = self._create_llm_caller(llm, attempted_rollout)
             
@@ -273,28 +271,21 @@ class LitWellLogClassifier(agl.LitAgent[WellLogTask]):
                 planner=planner,
                 executor=executor,
                 reflector=reflector,
-                config=config
+                config=config,
+                query_well_id=well_id,
             )
             
-            final_predictions = execution_results.get("final_predictions", [])
-            if final_predictions and ground_truth and len(final_predictions) == len(ground_truth):
-                final_acc = self._calculate_accuracy(final_predictions, ground_truth, config)
-                console.print(
-                    f"[green]✓ {dataset_name}/{well_id} batch {batch_idx}: "
-                    f"Final accuracy {final_acc:.4f}[/green]"
-                )
-                return final_acc
-            else:
-                console.print(f"[yellow]⚠ {dataset_name}/{well_id} batch {batch_idx}: Unable to calculate accuracy[/yellow]")
-                return 0.0
-            
+            final_acc = execution_results["terminal_accuracy"]
+            console.print(f"[green]✓ {dataset_name}/{well_id} batch {batch_idx}: Final accuracy {final_acc:.4f}[/green]")
+            return None
+
         except Exception as e:
             console.print(
                 f"[red]❌ Rollout Exception (dataset={dataset_name}, well={well_id}, batch={batch_idx}): "
                 f"{type(e).__name__}: {str(e)}[/red]"
             )
             console.print(f"[red]Full Stack Trace:[/red]\n{traceback.format_exc()}")
-            return -0.5
+            raise
     
     def _create_llm_caller(
         self,
@@ -319,6 +310,13 @@ class LitWellLogClassifier(agl.LitAgent[WellLogTask]):
             try:
                 result = langchain_llm.invoke([HumanMessage(content=content)])
                 response_content = result.content
+                response_metadata = getattr(result, "response_metadata", {}) or {}
+                response_id = response_metadata.get("id") or response_metadata.get("response_id")
+                if response_id is None:
+                    response = response_metadata.get("response", {})
+                    if isinstance(response, dict):
+                        response_id = response.get("id")
+                llm_caller.last_response_id = str(response_id) if response_id is not None else None
                 
                 if isinstance(response_content, bytes):
                     response_content = response_content.decode('utf-8', errors='replace')
@@ -329,7 +327,7 @@ class LitWellLogClassifier(agl.LitAgent[WellLogTask]):
                 
                 if not response_content or not response_content.strip():
                     console.print("[yellow]⚠ LLM returned empty response[/yellow]")
-                    response_content = "Error: Empty response from LLM"
+                    response_content = ""
                 
                 console.print(f"[dim]LLM Call: Type={type(result.content).__name__}, Length={len(response_content)}[/dim]")
                 
@@ -342,7 +340,6 @@ class LitWellLogClassifier(agl.LitAgent[WellLogTask]):
         
         return llm_caller
 
-    
     def _run_classification_with_rewards(
         self,
         dataset_name: str,
@@ -355,111 +352,128 @@ class LitWellLogClassifier(agl.LitAgent[WellLogTask]):
         planner: Planner,
         executor: ActionExecutor,
         reflector: Reflector,
-        config: Any
+        config: Any,
+        query_well_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        batch_data = self._model_visible_data(batch_data, config)
+        well_data = self._model_visible_data(well_data, config)
+
         results = {
             "trend_reward": 0.0,
+            "trend_rubric_reward": 0.0,
+            "terminal_accuracy": 0.0,
             "llm_acc_reward": 0.0,
             "reflection_reward": 0.0,
             "format_penalty": 0.0
         }
         
+        calls = []
+        pending = []
+
+        def record_action(action: str, state: Dict[str, Any]) -> None:
+            if not pending:
+                return
+            output = state["tool_outputs"].get(action, {})
+            for attributes in pending:
+                calls.append((attributes, state.copy(), output))
+            pending.clear()
+
+        def module_caller(module: str) -> Callable[[str], str]:
+            def invoke(prompt: str) -> str:
+                response = llm_caller(prompt)
+                attributes = {"mapo.module": module, "mapo.call_index": len(calls) + len(pending)}
+                response_id = getattr(llm_caller, "last_response_id", None)
+                if response_id:
+                    attributes["mapo.response_id"] = response_id
+                if module == "planner":
+                    calls.append((attributes, {}, {}))
+                else:
+                    pending.append(attributes)
+                return response
+            return invoke
+
         plan = planner.create_plan(
             batch_data=batch_data,
             well_data=well_data,
-            llm_caller=llm_caller if self.use_llm_planning else None,
+            llm_caller=module_caller("planner") if self.use_llm_planning else None,
             use_llm_planning=self.use_llm_planning
         )
         
+        if not self.use_reflection:
+            plan = [action for action in plan if action != "reflection_decision"]
+
         execution_results = executor.execute(
             plan=plan,
             batch_data=batch_data,
             well_data=well_data,
             batch_start_idx=batch_start_idx,
             llm_caller=llm_caller,
+            on_action=record_action,
+            module_callers={name: module_caller(name) for name in ("trend", "reasoning", "reflector")},
             context_length=self.context_length,
             post_length=self.post_length,
-            silent=True
+            silent=True,
+            query_well_id=query_well_id,
         )
-        
-        trend_description = execution_results.get("trend_description")
-        trend_format_error = execution_results.get("tool_outputs", {}).get("extract_trend_features", {}).get("format_error", False)
-        
-        if trend_description:
-            trend_reward = self._evaluate_trend_quality(
-                trend_description=trend_description,
-                batch_data=batch_data,
-                well_data=well_data,
-                batch_start_idx=batch_start_idx,
-                config=config
-            )
-            results["trend_reward"] = trend_reward
-            
-            if trend_format_error:
-                format_penalty = -0.3
-                results["format_penalty"] += format_penalty
-                emit_reward(format_penalty)
-                console.print(f"[yellow]⚠ Trend analysis format error penalty: {format_penalty:.4f}[/yellow]")
-            
-            emit_reward(trend_reward)
-            console.print(f"[dim]Trend analysis reward: {trend_reward:.4f}[/dim]")
-        
-        llm_predictions = execution_results.get("llm_predictions", [])
-        llm_format_error = execution_results.get("tool_outputs", {}).get("llm_classify", {}).get("format_error", False)
-        
-        if llm_predictions and ground_truth and len(llm_predictions) == len(ground_truth):
-            llm_acc = self._calculate_accuracy(llm_predictions, ground_truth, config)
-            results["llm_acc_reward"] = llm_acc
-            
-            if llm_format_error:
-                format_penalty = -0.5
-                results["format_penalty"] += format_penalty
-                emit_reward(format_penalty)
-                console.print(f"[yellow]⚠ LLM classification format error penalty: {format_penalty:.4f}[/yellow]")
-            
-            emit_reward(llm_acc)
-            console.print(f"[dim]LLM classification accuracy: {llm_acc:.4f}[/dim]")
-        elif llm_format_error:
-            format_penalty = -0.8
-            results["format_penalty"] += format_penalty
-            emit_reward(format_penalty)
-            console.print(f"[red]❌ LLM classification format error (unable to calc acc) penalty: {format_penalty:.4f}[/red]")
-        
-        if self.use_reflection:
-            nn_predictions = execution_results.get("nn_predictions", [])
-            knn_predictions = execution_results.get("knn_predictions", [])
-            final_predictions = execution_results.get("final_predictions", [])
-            reflection_format_error = execution_results.get("tool_outputs", {}).get("reflection_decision", {}).get("format_error", False)
-            
-            if all([nn_predictions, llm_predictions, knn_predictions, final_predictions, ground_truth]):
-                reflection_reward = self._calculate_reflection_reward(
-                    nn_predictions=nn_predictions,
-                    llm_predictions=llm_predictions,
-                    knn_predictions=knn_predictions,
-                    final_predictions=final_predictions,
-                    ground_truth=ground_truth,
-                    config=config
-                )
-                results["reflection_reward"] = reflection_reward
-                
-                if reflection_format_error:
-                    format_penalty = -0.5
-                    results["format_penalty"] += format_penalty
-                    emit_reward(format_penalty)
-                    console.print(f"[yellow]⚠ Reflection format error penalty: {format_penalty:.4f}[/yellow]")
-                
-                emit_reward(reflection_reward)
-                console.print(f"[dim]Reflection correction reward: {reflection_reward:.4f}[/dim]")
-            elif reflection_format_error:
-                format_penalty = -0.7
-                results["format_penalty"] += format_penalty
-                emit_reward(format_penalty)
-                console.print(f"[red]❌ Reflection format error (unable to calc reward) penalty: {format_penalty:.4f}[/red]")
-        
-        results["final_predictions"] = execution_results.get("final_predictions", [])
+
+        final_predictions = execution_results.get("final_predictions")
+        if not self.use_reflection:
+            final_predictions = execution_results.get("llm_predictions")
+        terminal_accuracy = self._calculate_accuracy(final_predictions, ground_truth, config)
+        results["terminal_accuracy"] = terminal_accuracy
+        for attributes, state, output in calls:
+            module = attributes["mapo.module"]
+            if module == "planner":
+                emit_reward(terminal_accuracy, attributes=attributes)
+                continue
+            penalty = 0.0
+            if module == "trend":
+                description = state.get("trend_description")
+                rubric = self._evaluate_trend_quality(
+                    description, batch_data, well_data, batch_start_idx, config
+                ) if description else 0.0
+                reward = self._combine_trend_reward(rubric, terminal_accuracy)
+                results["trend_rubric_reward"] = rubric
+                results["trend_reward"] = reward
+                if output.get("format_error"):
+                    penalty = -0.3
+            elif module == "reasoning":
+                predictions = state.get("llm_predictions")
+                reward = self._calculate_accuracy(predictions, ground_truth, config)
+                results["llm_acc_reward"] = reward
+                if output.get("format_error"):
+                    penalty = -0.5 if predictions and len(predictions) == len(ground_truth) else -0.8
+            else:
+                sources = [state.get(key) for key in (
+                    "nn_predictions", "llm_predictions", "knn_predictions", "final_predictions"
+                )]
+                valid = all(sources) and bool(ground_truth)
+                correction = self._calculate_reflection_reward(*sources, ground_truth, config) if valid else 0.0
+                results["reflection_reward"] = correction
+                emit_reward(correction, attributes=attributes)
+                reward = terminal_accuracy
+                if output.get("format_error"):
+                    penalty = -0.5 if valid else -0.7
+            if penalty:
+                results["format_penalty"] += penalty
+                emit_reward(penalty, attributes=attributes)
+            emit_reward(reward, attributes=attributes)
+
+        results["final_predictions"] = final_predictions
         results["execution_results"] = execution_results
-        
+
         return results
+
+
+    def _combine_trend_reward(
+        self,
+        trend_rubric_reward: float,
+        terminal_accuracy: float,
+    ) -> float:
+        return (
+            TREND_RUBRIC_WEIGHT * trend_rubric_reward
+            + TREND_TERMINAL_ACCURACY_WEIGHT * terminal_accuracy
+        )
 
     
     def _evaluate_trend_quality(
@@ -548,34 +562,11 @@ Provide your evaluation in JSON format:
     "reasoning": "Brief explanation"
 }}
 The overall_score should be the average of the four dimension scores. """ 
-    return prompt
+        return prompt
     def _parse_trend_evaluation(self, response: str) -> float:
-        import re
-        
         try:
-            if not response or not response.strip():
-                console.print("Regarding trend evaluation result, LLM output nothing!")
-                return 0.5
-            json_match = re.search(r'```json\s*(\{.*?\})\s*```', response, re.DOTALL)
-            if json_match:
-                json_str = json_match.group(1)
-            else:
-                json_str = response
-            
-            data = json.loads(json_str)
-            
-            overall_score = data.get("overall_score", 0.5)
-            
-            if overall_score == 0.5 and any(k in data for k in ["accuracy", "completeness", "clarity", "depth_info"]):
-                scores = [
-                    data.get("accuracy", 0.5),
-                    data.get("completeness", 0.5),
-                    data.get("clarity", 0.5),
-                    data.get("depth_info", 0.5)
-                ]
-                overall_score = sum(scores) / len(scores)
-            
-            return float(np.clip(overall_score, 0.0, 1.0))
+            data = parse_reward_json(response)
+            return float(np.clip(data["overall_score"], 0.0, 1.0))
             
         except Exception as e:
             console.print(f"[yellow]Trend evaluation parsing failed: {e}, {response}[/yellow]")
@@ -604,7 +595,14 @@ The overall_score should be the average of the four dimension scores. """
         ground_truth: List[int],
         config: Any
     ) -> float:
-        if len(final_predictions) != len(ground_truth):
+        prediction_sources = (
+            nn_predictions,
+            llm_predictions,
+            knn_predictions,
+            final_predictions,
+            ground_truth,
+        )
+        if any(len(source) != len(final_predictions) for source in prediction_sources):
             return 0.0
         
         ground_truth_labels = []
@@ -623,35 +621,22 @@ The overall_score should be the average of the four dimension scores. """
             final_pred = final_predictions[i]
             gt = ground_truth_labels[i]
             
-            three_preds = [nn_pred, llm_pred, knn_pred]
-            has_correct = gt in three_preds
-            
-            if not has_correct:
+            candidate_predictions = [nn_pred, llm_pred, knn_pred]
+            vote_counts = Counter(candidate_predictions)
+            if gt not in vote_counts:
                 rewards.append(0.0)
                 continue
-            
-            vote_counts = Counter(three_preds)
-            most_common_pred, most_common_count = vote_counts.most_common(1)[0]
-            
-            if most_common_count >= 2:
-                if final_pred == most_common_pred:
-                    rewards.append(0.0)
-                else:
-                    if final_pred == gt:
-                        rewards.append(1.0)
-                    else:
-                        rewards.append(-1.0)
+
+            mode_count = max(vote_counts.values())
+            if mode_count >= 3:
+                rewards.append(0.0)
+            elif final_pred == gt:
+                rewards.append(1.0)
             else:
-                if final_pred == gt:
-                    rewards.append(1.0)
-                else:
-                    rewards.append(-0.5)
-        
-        avg_reward = sum(rewards) / len(rewards) if rewards else 0.0
-        
-        normalized_reward = (avg_reward + 1.0) / 2.0
-        
-        return normalized_reward
+                eta = 1.0 if mode_count == 2 else 0.5
+                rewards.append(-eta)
+
+        return sum(rewards) / len(rewards) if rewards else 0.0
 
     def _get_depth_column(self, config: Any) -> str:
         for col in config.FEATURE_COLUMNS:
@@ -665,7 +650,8 @@ The overall_score should be the average of the four dimension scores. """
         well_data: pd.DataFrame,
         batch_start_idx: int,
         llm_caller: Callable[[str], str],
-        dataset_name: str
+        dataset_name: str,
+        well_id: Optional[str] = None,
     ) -> Optional[List[str]]:
         if dataset_name not in self.planners:
             console.print(f"[red]Error: Unknown dataset {dataset_name}[/red]")
@@ -674,6 +660,9 @@ The overall_score should be the average of the four dimension scores. """
         planner = self.planners[dataset_name]
         executor = self.executors[dataset_name]
         reflector = self.reflectors[dataset_name]
+        config = self.configs[dataset_name]
+        batch_data = self._model_visible_data(batch_data, config)
+        well_data = self._model_visible_data(well_data, config)
         
         plan = planner.create_plan(
             batch_data=batch_data,
@@ -689,7 +678,8 @@ The overall_score should be the average of the four dimension scores. """
             batch_start_idx=batch_start_idx,
             llm_caller=llm_caller,
             context_length=self.context_length,
-            post_length=self.post_length
+            post_length=self.post_length,
+            query_well_id=well_id,
         )
         
         if self.use_reflection:
@@ -724,7 +714,8 @@ The overall_score should be the average of the four dimension scores. """
             
             wells = self.data_loaders[dataset_name].load_from_directory(
                 directory=directory,
-                split=split
+                split=split,
+                strict=True,
             )
             
             self.wells_by_dataset[dataset_name] = wells
@@ -799,7 +790,8 @@ The overall_score should be the average of the four dimension scores. """
                 well_data=well_data,
                 batch_start_idx=start_idx,
                 llm_caller=llm_caller,
-                dataset_name=dataset_name
+                dataset_name=dataset_name,
+                well_id=well_id,
             )
             
             if predictions:

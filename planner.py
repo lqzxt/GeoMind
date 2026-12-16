@@ -146,25 +146,45 @@ class Planner:
         well_data: pd.DataFrame
     ) -> str:
         feature_stats_lines = []
-        feature_cols = [col for col in batch_data.columns 
-                        if col not in ['DEPTH_MD', 'WELL', 'FORMATION', 'GROUP', 'LITHOLOGY']]
-        
-        for col in feature_cols[:10]:
-            if col in batch_data.columns:
-                mean_val = batch_data[col].mean()
-                std_val = batch_data[col].std()
-                if pd.notna(mean_val) and pd.notna(std_val):
-                    feature_stats_lines.append(f"  - {col}: mean={mean_val:.2f}, std={std_val:.2f}")
-                else:
-                    feature_stats_lines.append(f"  - {col}: mean=N/A, std=N/A")
+        feature_cols = [
+            column for column in self.config.FEATURE_COLUMNS
+            if column in batch_data.columns
+            and column != self.config.TARGET_COLUMN
+        ]
+
+        for col in feature_cols:
+            numeric_values = pd.to_numeric(batch_data[col], errors="coerce")
+            mean_val = numeric_values.mean()
+            std_val = numeric_values.std()
+            if pd.notna(mean_val) and pd.notna(std_val):
+                feature_stats_lines.append(f"  - {col}: mean={mean_val:.2f}, std={std_val:.2f}")
+            else:
+                feature_stats_lines.append(f"  - {col}: mean=N/A, std=N/A")
         
         feature_stats = "\n".join(feature_stats_lines) if feature_stats_lines else "  - No feature statistics available"
         
-        missing_ratio = batch_data.isnull().sum().sum() / (len(batch_data) * len(batch_data.columns))
-        
-        depth_col = 'DEPTH_MD' if 'DEPTH_MD' in batch_data.columns else 'DEPTH'
-        depth_min = batch_data[depth_col].min() if depth_col in batch_data.columns else 0
-        depth_max = batch_data[depth_col].max() if depth_col in batch_data.columns else 0
+        feature_frame = batch_data[feature_cols] if feature_cols else batch_data.iloc[:, 0:0]
+        denominator = len(feature_frame) * len(feature_frame.columns)
+        missing_ratio = (
+            feature_frame.isnull().sum().sum() / denominator
+            if denominator
+            else 0.0
+        )
+
+        depth_col = next(
+            (
+                column for column in feature_cols
+                if column.upper() in {"DEPTH", "DEPT", "DEPTH_MD"}
+            ),
+            None,
+        )
+        depth_values = (
+            pd.to_numeric(batch_data[depth_col], errors="coerce")
+            if depth_col
+            else pd.Series(dtype=float)
+        )
+        depth_min = depth_values.min() if pd.notna(depth_values.min()) else 0
+        depth_max = depth_values.max() if pd.notna(depth_values.max()) else 0
         
         prompt = PLANNING_PROMPT_TEMPLATE.format(
             tool_descriptions=TOOL_DESCRIPTIONS,

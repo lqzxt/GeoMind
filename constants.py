@@ -1,22 +1,25 @@
 from typing import Dict, List, Tuple
+from pathlib import Path
+
+DATA_ROOT = Path(__file__).resolve().parent / "well_dataset"
 
 class FaciesConfig:
     DATASET_NAME = "facies"
-    TRAIN_PATH = "well_dataset/facies/train"
-    VAL_PATH = "well_dataset/facies/val"
-    TEST_PATH = "well_dataset/facies/test"
+    TRAIN_PATH = str(DATA_ROOT / "facies" / "train")
+    VAL_PATH = str(DATA_ROOT / "facies" / "val")
+    TEST_PATH = str(DATA_ROOT / "facies" / "test")
     
     @staticmethod
     def get_model_path(split: str, model_name: str = None) -> str:
         if model_name is None:
             base_paths = {
-                'train': "well_dataset/facies/train",
-                'val': "well_dataset/facies/val",
-                'test': "well_dataset/facies/test"
+                'train': str(DATA_ROOT / "facies" / "train"),
+                'val': str(DATA_ROOT / "facies" / "val"),
+                'test': str(DATA_ROOT / "facies" / "test")
             }
-            return base_paths.get(split, "well_dataset/facies/train")
+            return base_paths.get(split, base_paths["train"])
         else:
-            return f"well_dataset/facies/{split}_{model_name}"
+            return str(DATA_ROOT / "facies" / f"{split}_{model_name}")
     
     TARGET_COLUMN = "Facies"
     
@@ -73,22 +76,22 @@ class FaciesConfig:
 
 class Force2020Config:
     DATASET_NAME = "FORCE-2020"
-    TRAIN_PATH = "well_dataset/FORCE-2020/train"
-    VAL_PATH = "well_dataset/FORCE-2020/dev"
-    TEST_PATH = "well_dataset/FORCE-2020/test"
+    TRAIN_PATH = str(DATA_ROOT / "FORCE-2020" / "train")
+    VAL_PATH = str(DATA_ROOT / "FORCE-2020" / "dev")
+    TEST_PATH = str(DATA_ROOT / "FORCE-2020" / "test")
     
     @staticmethod
     def get_model_path(split: str, model_name: str = None) -> str:
         if model_name is None:
             base_paths = {
-                'train': "well_dataset/FORCE-2020/train",
-                'val': "well_dataset/FORCE-2020/dev",
-                'test': "well_dataset/FORCE-2020/test"
+                'train': str(DATA_ROOT / "FORCE-2020" / "train"),
+                'val': str(DATA_ROOT / "FORCE-2020" / "dev"),
+                'test': str(DATA_ROOT / "FORCE-2020" / "test")
             }
-            return base_paths.get(split, "well_dataset/FORCE-2020/train")
+            return base_paths.get(split, base_paths["train"])
         else:
             actual_split = 'dev' if split == 'val' else split
-            return f"well_dataset/FORCE-2020/{actual_split}_{model_name}"
+            return str(DATA_ROOT / "FORCE-2020" / f"{actual_split}_{model_name}")
     
     TARGET_COLUMN = "label"
     
@@ -135,21 +138,21 @@ class Force2020Config:
 
 class GeolinkConfig:
     DATASET_NAME = "geolink"
-    TRAIN_PATH = "well_dataset/geolink/train"
-    VAL_PATH = "well_dataset/geolink/val"
-    TEST_PATH = "well_dataset/geolink/test"
+    TRAIN_PATH = str(DATA_ROOT / "geolink" / "train")
+    VAL_PATH = str(DATA_ROOT / "geolink" / "val")
+    TEST_PATH = str(DATA_ROOT / "geolink" / "test")
     
     @staticmethod
     def get_model_path(split: str, model_name: str = None) -> str:
         if model_name is None:
             base_paths = {
-                'train': "well_dataset/geolink/train",
-                'val': "well_dataset/geolink/val",
-                'test': "well_dataset/geolink/test"
+                'train': str(DATA_ROOT / "geolink" / "train"),
+                'val': str(DATA_ROOT / "geolink" / "val"),
+                'test': str(DATA_ROOT / "geolink" / "test")
             }
-            return base_paths.get(split, "well_dataset/geolink/train")
+            return base_paths.get(split, base_paths["train"])
         else:
-            return f"well_dataset/geolink/{split}_{model_name}"
+            return str(DATA_ROOT / "geolink" / f"{split}_{model_name}")
     
     TARGET_COLUMN = "Lithology_geolink"
     
@@ -214,21 +217,21 @@ class GeolinkConfig:
 
 class SEAMConfig:
     DATASET_NAME = "SEAM"
-    TRAIN_PATH = "well_dataset/SEAM/train"
-    VAL_PATH = "well_dataset/SEAM/val"
-    TEST_PATH = "well_dataset/SEAM/test"
+    TRAIN_PATH = str(DATA_ROOT / "SEAM" / "train")
+    VAL_PATH = str(DATA_ROOT / "SEAM" / "val")
+    TEST_PATH = str(DATA_ROOT / "SEAM" / "test")
     
     @staticmethod
     def get_model_path(split: str, model_name: str = None) -> str:
         if model_name is None:
             base_paths = {
-                'train': "well_dataset/SEAM/train",
-                'val': "well_dataset/SEAM/val",
-                'test': "well_dataset/SEAM/test"
+                'train': str(DATA_ROOT / "SEAM" / "train"),
+                'val': str(DATA_ROOT / "SEAM" / "val"),
+                'test': str(DATA_ROOT / "SEAM" / "test")
             }
-            return base_paths.get(split, "well_dataset/SEAM/train")
+            return base_paths.get(split, base_paths["train"])
         else:
-            return f"well_dataset/SEAM/{split}_{model_name}"
+            return str(DATA_ROOT / "SEAM" / f"{split}_{model_name}")
     
     TARGET_COLUMN = "LayerGeoIndex"
     

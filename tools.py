@@ -26,6 +26,7 @@ class LithologyTool:
         
         self.train_data: Optional[pd.DataFrame] = None
         self.train_features: Optional[np.ndarray] = None
+        self._index_metadata: Optional[pd.DataFrame] = None
         self._index_built = False
         
         self.transition_matrix: Optional[Dict[str, Dict[str, float]]] = None
@@ -135,17 +136,38 @@ For EACH feature, provide quantitative trend descriptions including:
                 return col
         return 'Depth'
     
-    def build_retrieval_index(self, train_data: pd.DataFrame):
-        self.train_data = train_data
-        self.train_features = train_data[self.feature_columns].values
+    def build_retrieval_index(
+        self,
+        train_data: pd.DataFrame,
+        metadata: Optional[pd.DataFrame] = None,
+    ):
+        self.train_data = train_data.reset_index(drop=True).copy()
+        self.train_features = self.train_data[self.feature_columns].values
+        if metadata is not None:
+            metadata = metadata.reset_index(drop=True).copy()
+            if len(metadata) != len(self.train_data):
+                raise ValueError("Retrieval metadata length must match train data length")
+            self._index_metadata = metadata
+        else:
+            metadata_columns = [
+                column
+                for column in ("well_id", "row_id", "fold_id")
+                if column in self.train_data.columns
+            ]
+            self._index_metadata = (
+                self.train_data[metadata_columns].copy()
+                if metadata_columns
+                else None
+            )
         self._index_built = True
-        console.print(f"[green]Retrieval index built successfully (samples: {len(train_data)})[/green]")
+        console.print(f"[green]Retrieval index built successfully (samples: {len(self.train_data)})[/green]")
     
     def retrieve_nearest_neighbors(
         self,
         query_sample: np.ndarray,
         num_neighbors: int = 3,
-        distance_metric: str = "euclidean"
+        distance_metric: str = "euclidean",
+        exclude_identity: Optional[Dict[str, Any]] = None,
     ) -> List[Dict]:
         if not self._index_built:
             raise ValueError("Index not built, please call build_retrieval_index() first")
@@ -169,7 +191,14 @@ For EACH feature, provide quantitative trend descriptions including:
         else:
             distances = np.sqrt(np.sum((norm_train - norm_query) ** 2, axis=1))
         
-        top_indices = np.argsort(distances)[:num_neighbors]
+        ordered_indices = np.argsort(distances)
+        top_indices = []
+        for idx in ordered_indices:
+            if exclude_identity and self._should_exclude_index(idx, exclude_identity):
+                continue
+            top_indices.append(idx)
+            if len(top_indices) == num_neighbors:
+                break
         
         neighbors = []
         for idx in top_indices:
@@ -188,33 +217,69 @@ For EACH feature, provide quantitative trend descriptions including:
                 label = str(label_raw)
             
             dist = float(distances[idx])
-            neighbors.append({
+            neighbor = {
                 'features': {col: float(row.get(col, 0)) for col in self.feature_columns},
                 'label': label,
                 'distance': dist,
                 'similarity': 1 / (1 + dist)
-            })
+            }
+            if self._index_metadata is not None:
+                neighbor.update(self._index_metadata.iloc[idx].to_dict())
+            neighbors.append(neighbor)
         
         return neighbors
+
+    def _should_exclude_index(
+        self,
+        index: int,
+        identity: Dict[str, Any],
+    ) -> bool:
+        if self._index_metadata is None:
+            return bool(identity)
+
+        metadata = self._index_metadata.iloc[index]
+        if not all(key in metadata.index for key in identity):
+            return True
+        for scope in ("well_id", "fold_id"):
+            if scope in identity and scope in metadata.index:
+                if metadata[scope] == identity[scope]:
+                    return True
+
+        comparable_keys = [
+            key for key in identity
+            if key in metadata.index
+        ]
+        return bool(comparable_keys) and all(metadata[key] == identity[key] for key in comparable_keys)
     
     def knn_classify(
         self,
         batch_data: pd.DataFrame,
         num_neighbors: int = 5,
-        distance_metric: str = "euclidean"
+        distance_metric: str = "euclidean",
+        query_well_id: Optional[str] = None,
+        query_row_start: Optional[int] = None,
+        query_fold_id: Optional[Any] = None,
     ) -> List[str]:
         if not self._index_built:
             raise ValueError("Index not built, please call build_retrieval_index() first")
         
         predictions = []
         
-        for _, row in batch_data.iterrows():
+        for offset, (_, row) in enumerate(batch_data.iterrows()):
             query_sample = row[self.feature_columns].values
+            query_identity = {}
+            if query_well_id is not None:
+                query_identity["well_id"] = query_well_id
+            if query_row_start is not None:
+                query_identity["row_id"] = query_row_start + offset
+            if query_fold_id is not None:
+                query_identity["fold_id"] = query_fold_id
             
             neighbors = self.retrieve_nearest_neighbors(
                 query_sample=query_sample,
                 num_neighbors=num_neighbors,
-                distance_metric=distance_metric
+                distance_metric=distance_metric,
+                exclude_identity=query_identity or None,
             )
             
             voted_label, _ = self._get_neighbor_vote(neighbors)
@@ -572,49 +637,113 @@ For EACH feature, provide quantitative trend descriptions including:
         return type_mapping.get(dtype, dtype)
     
     
-    def build_transition_matrix(self, train_data: pd.DataFrame, smoothing: float = 0.01):
-        if self.config.TARGET_COLUMN not in train_data.columns:
-            console.print(f"[red]Error: Training data missing label column {self.config.TARGET_COLUMN}[/red]")
-            return
-        
-        transition_counts = {}
-        raw_labels = train_data[self.config.TARGET_COLUMN].tolist()
-        
-        labels = []
-        for label in raw_labels:
-            if isinstance(label, (int, float, np.integer, np.floating)):
-                label_int = int(label)
-                if label_int in self.label_mapping:
-                    labels.append(self.label_mapping[label_int])
-                else:
-                    labels.append(str(label))
-            else:
-                labels.append(str(label))
-        
-        for i in range(len(labels) - 1):
-            from_label = labels[i]
-            to_label = labels[i + 1]
-            
-            if from_label not in transition_counts:
-                transition_counts[from_label] = {}
-            
-            transition_counts[from_label][to_label] = \
-                transition_counts[from_label].get(to_label, 0) + 1
-        
+    def build_transition_matrix(self, train_data: Any, smoothing: float = 0.01):
+        if isinstance(train_data, dict):
+            well_frames = list(train_data.values())
+        elif isinstance(train_data, (list, tuple)):
+            well_frames = list(train_data)
+        else:
+            well_frames = [train_data]
+
+        transition_counts: Dict[str, Dict[str, int]] = {}
+        for well_data in well_frames:
+            if not isinstance(well_data, pd.DataFrame):
+                continue
+            if self.config.TARGET_COLUMN not in well_data.columns:
+                console.print(
+                    f"[red]Error: Training data missing label column {self.config.TARGET_COLUMN}[/red]"
+                )
+                return
+
+            ordered_data = self._order_well_for_transitions(well_data)
+            labels = [
+                self._normalize_transition_label(value)
+                for value in ordered_data[self.config.TARGET_COLUMN].tolist()
+            ]
+            depths = self._transition_depths(ordered_data)
+            depth_gap = self._transition_depth_gap(depths)
+
+            for index in range(len(labels) - 1):
+                from_label = labels[index]
+                to_label = labels[index + 1]
+                if from_label is None or to_label is None:
+                    continue
+                if depths is not None:
+                    if depths[index] is None or depths[index + 1] is None:
+                        continue
+                    if depths[index + 1] - depths[index] > depth_gap:
+                        continue
+
+                if from_label not in transition_counts:
+                    transition_counts[from_label] = {}
+                transition_counts[from_label][to_label] = (
+                    transition_counts[from_label].get(to_label, 0) + 1
+                )
+
         self.transition_matrix = {}
-        all_labels = set(self.class_names)
-        
-        for from_label in transition_counts:
-            total_count = sum(transition_counts[from_label].values())
+        all_labels = list(self.class_names)
+        for from_label, outgoing_counts in transition_counts.items():
+            total_count = sum(outgoing_counts.values())
+            denominator = total_count + smoothing * len(all_labels)
             self.transition_matrix[from_label] = {}
-            
             for to_label in all_labels:
-                count = transition_counts[from_label].get(to_label, 0)
-                prob = (count + smoothing) / (total_count + smoothing * len(all_labels))
-                self.transition_matrix[from_label][to_label] = prob
-        
+                count = outgoing_counts.get(to_label, 0)
+                if denominator == 0:
+                    probability = 0.0
+                else:
+                    probability = (count + smoothing) / denominator
+                self.transition_matrix[from_label][to_label] = probability
+
         self._transition_built = True
-        console.print(f"[green]Transition matrix built successfully ({len(self.transition_matrix)} starting states)[/green]")
+        console.print(
+            f"[green]Transition matrix built successfully ({len(self.transition_matrix)} starting states)[/green]"
+        )
+
+    def _normalize_transition_label(self, label: Any) -> Optional[str]:
+        if pd.isna(label):
+            return None
+        if isinstance(label, (int, float, np.integer, np.floating)):
+            label_int = int(label)
+            if label_int in self.label_mapping:
+                return self.label_mapping[label_int]
+            return str(label)
+        normalized = str(label)
+        if normalized.lower() in {"nan", "none", ""}:
+            return None
+        return normalized
+
+    def _get_transition_depth_column(self, data: pd.DataFrame) -> Optional[str]:
+        for column in self.feature_columns:
+            if column in data.columns and column.upper() in {"DEPTH", "DEPT", "DEPTH_MD"}:
+                return column
+        return None
+
+    def _order_well_for_transitions(self, well_data: pd.DataFrame) -> pd.DataFrame:
+        depth_column = self._get_transition_depth_column(well_data)
+        if depth_column is None:
+            return well_data.reset_index(drop=True)
+        return well_data.sort_values(depth_column, kind="stable").reset_index(drop=True)
+
+    def _transition_depths(self, well_data: pd.DataFrame) -> Optional[List[Optional[float]]]:
+        depth_column = self._get_transition_depth_column(well_data)
+        if depth_column is None:
+            return None
+        values = pd.to_numeric(well_data[depth_column], errors="coerce").tolist()
+        return [float(value) if pd.notna(value) else None for value in values]
+
+    def _transition_depth_gap(self, depths: Optional[List[Optional[float]]]) -> float:
+        if not depths:
+            return float("inf")
+        positive_steps = [
+            depths[index + 1] - depths[index]
+            for index in range(len(depths) - 1)
+            if depths[index] is not None
+            and depths[index + 1] is not None
+            and depths[index + 1] > depths[index]
+        ]
+        if not positive_steps:
+            return float("inf")
+        return float(np.median(positive_steps) * 3.0)
     
     def lithology_transition_check(
         self,

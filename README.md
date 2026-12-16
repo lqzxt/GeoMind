@@ -17,12 +17,9 @@ To facilitate effective contextual reasoning, GeoMind combines domain-adaptive s
 ## 🚀 Key Features
 
 - **Adaptive contextual evidence acquisition:** Dynamically selects and orchestrates analytical tools according to well-log characteristics and geological context.
-- **Evidence-grounded agentic reasoning:** Integrates numerical predictions, historical geological references, and semantic trend descriptions through a Planner–Executor–Reflector workflow.
-- **Hierarchical geological toolkit:** Seven specialized tools across perception, reasoning, and analysis support evidence construction, lithology inference, and stratigraphic validation.
+- **Evidence-grounded agentic reasoning:** Integrates heterogeneous geological evidence through a Planner–Executor–Reflector workflow equipped with seven specialized tools.
 - **Fine-grained process supervision:** Provides dedicated learning signals for trend interpretation, intermediate prediction accuracy, and reflection-based correction.
-- **Module-aware policy optimization:** MAPO uses module-local group-relative advantages and state-aware attenuation to address credit assignment across multi-step agent interactions.
-- **Inference-consistent training:** Well-level K-fold stacking generates out-of-fold numerical predictions and excludes held-out wells from fold-specific retrieval indices and stratigraphic transition statistics.
-- **Compatibility across numerical predictors:** GeoMind consistently improves XGBoost, InceptionTime, and GPT4TS across the evaluated benchmarks.
+- **Module-aware policy optimization:** Employs module-local group-relative advantages and state-aware attenuation to address credit assignment across multi-step agent interactions.
 
 ## 🧩 GeoMind Framework
 
@@ -102,15 +99,29 @@ GeoMind achieves the highest weighted F1 among the evaluated baselines on all fo
 | [FORCE](https://www.kaggle.com/datasets/faresazzam/well-logs-dataset-for-machine-learning) | FORCE 2020 lithology prediction context | 4 / 2 / 5 | 52,766 | 9 | 5 |
 | [GeoLink](https://github.com/LukasMosser/geolink_dataset) | GEOLINK-S2 North Sea well logs | 80 / 23 / 25 | 580,205 | 9 | 11 |
 
-Organize the prepared datasets as follows:
+Store the prepared CSV splits under `well_dataset/`. Training reads `train_gpt4ts` and `val_gpt4ts` by default because the example passes `--model_name gpt4ts`. Inference reads `train_gpt4ts` and `test_gpt4ts`. Use the unsuffixed `train`, `val`, and `test` directories when running with no model-name suffix. FORCE-2020 uses `dev` and `dev_gpt4ts` for validation.
 
 ```text
-data/
+well_dataset/
 ├── facies/
-├── force/
+│   ├── train_gpt4ts/
+│   ├── val_gpt4ts/
+│   └── test_gpt4ts/
+├── FORCE-2020/
+│   ├── train_gpt4ts/
+│   ├── dev_gpt4ts/
+│   └── test_gpt4ts/
 ├── geolink/
-└── seam/
+│   ├── train_gpt4ts/
+│   ├── val_gpt4ts/
+│   └── test_gpt4ts/
+└── SEAM/
+    ├── train_gpt4ts/
+    ├── val_gpt4ts/
+    └── test_gpt4ts/
 ```
+
+Each split directory contains one labeled CSV per well. To use a user-defined train/validation or fold split, pass both `--train_dir` and `--val_dir`; those directories are read directly and are supported for one dataset per run.
 
 ## 🚅 Training
 
